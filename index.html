@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Catch You 24H</title>
+<style>
+:root{color-scheme:dark;font:600 15px system-ui,sans-serif;background:#18141c;color:#fff}
+*{box-sizing:border-box}
+body{margin:0;overflow:hidden}
+[hidden]{display:none!important}
+canvas{display:block;width:100vw;height:100dvh;touch-action:none}
+button{font:inherit;cursor:pointer;touch-action:manipulation}
+.overlay-button{position:absolute;padding:0;border:0;background:transparent;border-radius:12px}
+.overlay-button:focus-visible{outline:3px solid white;outline-offset:-3px}
+.overlay-button:disabled{cursor:default;background:#28232d9e}
+.sprite{position:relative;background-repeat:no-repeat}
+.hud{position:fixed;left:50%;bottom:max(6px,env(safe-area-inset-bottom));transform:translateX(-50%);width:min(96vw,1200px);aspect-ratio:2128/121;background-image:url(Menu/Gamemenu.png);background-size:102.07% 598.35%;background-position:50% 49.92%}
+.hud-areas{position:absolute;inset:-10px 0;pointer-events:none}
+.hud-areas button{pointer-events:auto}
+#balance{position:absolute;left:5.8%;top:50%;transform:translateY(-50%);font-size:clamp(8px,1.35vw,17px);font-variant-numeric:tabular-nums;white-space:nowrap;text-shadow:0 1px 2px #160e1b}
+#placement{position:fixed;width:156px;height:50px;background-image:url(Menu/Furnituremenu.png);background-size:180.40% 189.53%;background-position:50% 50.58%;z-index:2}
+#placement button{top:8%;height:84%;width:30%}
+#notice{position:fixed;bottom:max(10vh,48px);left:50%;transform:translateX(-50%);padding:7px 11px;border-radius:9px;background:#2e2037ee;max-width:90vw;text-align:center;pointer-events:none}
+#overlay{position:fixed;inset:0;display:grid;place-items:center;background:#120d19a3;padding:10px;z-index:3}
+#buy-panel{width:min(94vw,800px,180dvh);aspect-ratio:1774/887;background:url(Menu/Buymenu.png) center/100% 100% no-repeat}
+.dialog{width:min(92vw,420px);max-height:88dvh;overflow:auto;background:#302437;border:1px solid #705675;border-radius:18px;padding:20px}
+.dialog h1{margin-top:0;font-size:1.35rem}
+.dialog ul{padding-left:20px;line-height:1.7}
+.dialog button{background:#c5fa1a;color:#23182a;border:0;border-radius:13px;padding:10px 15px;margin:4px 4px 4px 0}
+</style>
+</head>
+<body>
+<canvas id="map" aria-label="Store map. Drag to pan, pinch to zoom."></canvas>
+<nav class="hud sprite" aria-label="Game menu">
+  <output id="balance"></output>
+  <div class="hud-areas">
+    <button class="overlay-button" id="open-buy" aria-label="Buy" style="inset:0 auto 0 32%;width:13%"></button>
+    <button class="overlay-button" data-panel="Staff" aria-label="Staff" style="inset:0 auto 0 45%;width:12%"></button>
+    <button class="overlay-button" data-panel="Stock" aria-label="Stock" style="inset:0 auto 0 57%;width:12%"></button>
+    <button class="overlay-button" data-panel="Objectives" aria-label="Objectives" style="inset:0 auto 0 69%;width:16%"></button>
+    <button class="overlay-button" data-panel="Options" aria-label="Options" style="inset:0 auto 0 85%;width:15%"></button>
+  </div>
+</nav>
+<div id="placement" class="sprite" aria-label="Furniture placement" hidden>
+  <button class="overlay-button" id="cancel" aria-label="Cancel" style="left:5%"></button>
+  <button class="overlay-button" id="rotate" aria-label="Rotate 90 degrees" style="left:35%"></button>
+  <button class="overlay-button" id="confirm" aria-label="Confirm placement" style="left:65%"></button>
+</div>
+<output id="notice" role="status" hidden></output>
+<div id="overlay" hidden>
+  <section id="buy-panel" class="sprite" role="dialog" aria-modal="true" aria-label="Buy furniture" hidden>
+    <button class="overlay-button" id="select-counter" aria-label="Checkout Counter" aria-pressed="true" style="inset:23% auto auto 4%;width:36%;height:7%"></button>
+    <button class="overlay-button" id="purchase" aria-label="Buy Checkout Counter for 450,000 won" style="inset:76% auto auto 54%;width:31%;height:14%"></button>
+    <button class="overlay-button" data-close aria-label="Close" style="inset:7% 3% auto auto;width:7%;height:13%"></button>
+  </section>
+  <section id="detail-panel" class="dialog" role="dialog" aria-modal="true" aria-labelledby="panel-title" hidden>
+    <h1 id="panel-title"></h1><div id="panel-body"></div>
+    <button id="reset-view" hidden>Reset Zoom</button><button data-close>Close</button>
+  </section>
+</div>
+<script>
+'use strict';
+const find = id => document.getElementById(id);
+const map = find('map');
+const ctx = map.getContext('2d');
+const mapImage = new Image();
+const counterImage = new Image();
+const price = 450000;
+const startingBalance = 2000000;
+const currency = value => '₩' + value.toLocaleString('en-US');
+const cols = 32, rows = 18;
+const basis = {x:590,y:296, ax:19.7,ay:9.63, bx:-18.05,by:9.88};
+const dimensions = {w:1500,h:1049};
+const camera = {zoom:1,x:0,y:0,fit:1};
+const contacts = new Map();
+const counters = [];
+let pending = null, gesture = null, single = null, frame = 0, timer;
+
+function project(x,y,z=0) {
+  return {x:basis.x+x*basis.ax+y*basis.bx,y:basis.y+x*basis.ay+y*basis.by-z};
+}
+function unproject(x,y) {
+  const dx=x-basis.x, dy=y-basis.y;
+  const determinant=basis.ax*basis.by-basis.ay*basis.bx;
+  return {x:(dx*basis.by-dy*basis.bx)/determinant,y:(dy*basis.ax-dx*basis.ay)/determinant};
+}
+const zoomScale = () => camera.fit*camera.zoom;
+const toWorld = point => ({x:(point.x-camera.x)/zoomScale(),y:(point.y-camera.y)/zoomScale()});
+const toScreen = point => ({x:point.x*zoomScale()+camera.x,y:point.y*zoomScale()+camera.y});
+const sizeOf = item => item.turn%2 ? {w:1,h:2} : {w:2,h:1};
+const balance = () => startingBalance-counters.length*price;
+const clamp = (value,min,max) => Math.min(max,Math.max(min,value));
+
+function checks(item, ignore=item.editing) {
+  const {w,h}=sizeOf(item);
+  if(item.x<0||item.y<0||item.x+w>cols||item.y+h>rows) return false;
+  if(item.x<16 && item.x+w>13 && item.y+h>rows-3) return false;
+  return !counters.some(other=>{
+    if(other===ignore) return false;
+    const s=sizeOf(other);
+    return item.x<other.x+s.w && item.x+w>other.x && item.y<other.y+s.h && item.y+h>other.y;
+  });
+}
+function polygon(points,color,stroke) {
+  ctx.beginPath();
+  points.forEach(({x,y},index)=>index?ctx.lineTo(x,y):ctx.moveTo(x,y));
+  ctx.closePath(); ctx.fillStyle=color; ctx.fill();
+  if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1.4;ctx.stroke();}
+}
+function tile(x,y,w,h,color,stroke) {
+  polygon([project(x,y),project(x+w,y),project(x+w,y+h),project(x,y+h)],color,stroke);
+}
+function block(x,y,w,h,bottom,top,tones) {
+  const a=project(x,y,top), b=project(x+w,y,top);
+  const c=project(x+w,y+h,top), d=project(x,y+h,top);
+  polygon([d,c,project(x+w,y+h,bottom),project(x,y+h,bottom)],tones[0]);
+  polygon([b,c,project(x+w,y+h,bottom),project(x+w,y,bottom)],tones[1]);
+  polygon([a,b,c,d],tones[2]);
+}
+function drawCounter(item) {
+  const {x,y,turn}=item,{w,h}=sizeOf(item);
+  if(turn===0&&counterImage.complete&&counterImage.naturalWidth){
+    const front=project(x+w,y+h);
+    ctx.drawImage(counterImage,338,130,1036,693,front.x-49,front.y-40,75,45);
+    return;
+  }
+  block(x+.06,y+.06,w-.12,h-.12,0,14,['#483649','#352938','#6c586b']);
+  block(x+.06,y+.06,w-.12,h-.12,12,15,['#aacf14','#7fa522','#c3e733']);
+  block(x+.03,y+.03,w-.06,h-.06,15,18,['#a99c94','#8a8177','#e6dace']);
+  const px=x+(turn===2?.26:turn===1?.17:.55), py=y+(turn===3?.27:turn===2?.42:1.4);
+  block(px,py,.3,.3,18,22,['#322d37','#231e27','#57505a']);
+  block(px,py,.11,.31,22,28,['#27242c','#19171e','#595160']);
+}
+function render() {
+  frame=0;
+  const ratio=window.devicePixelRatio||1, width=map.clientWidth, height=map.clientHeight;
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  ctx.clearRect(0,0,width,height);
+  ctx.translate(camera.x,camera.y);ctx.scale(zoomScale(),zoomScale());
+  if(mapImage.complete&&mapImage.naturalWidth)ctx.drawImage(mapImage,0,0,dimensions.w,dimensions.h);
+  if(pending){
+    const {w,h}=sizeOf(pending), valid=checks(pending);
+    tile(pending.x,pending.y,w,h,valid?'#b9ff2366':'#fa3c536e',valid?'#dcff70':'#ff5166');
+  }
+  const visible=counters.filter(item=>item!==pending?.editing);
+  if(pending) visible.push(pending);
+  visible.sort((left,right)=>left.x+left.y-right.x-right.y);
+  for(const counter of visible)drawCounter(counter);
+  const controls=find('placement');
+  controls.hidden=!pending;
+  if(pending){
+    const size=sizeOf(pending), foot=toScreen(project(pending.x+size.w,pending.y+size.h));
+    controls.style.left=clamp(foot.x-78,5,Math.max(5,width-161))+'px';
+    controls.style.top=clamp(foot.y+7,5,Math.max(5,height-86))+'px';
+    find('confirm').disabled=!checks(pending)||(!pending.editing&&balance()<price);
+  }
+  find('balance').textContent=currency(balance());
+}
+function draw(){if(!frame)frame=requestAnimationFrame(render);}
+function fitView(){
+  camera.fit=Math.min(map.clientWidth/dimensions.w,map.clientHeight/dimensions.h);
+  camera.zoom=1;camera.x=(map.clientWidth-dimensions.w*camera.fit)/2;
+  camera.y=(map.clientHeight-dimensions.h*camera.fit)/2;
+  draw();
+}
+function resize(){
+  const dpr=window.devicePixelRatio||1;
+  map.width=Math.round(map.clientWidth*dpr);map.height=Math.round(map.clientHeight*dpr);
+  fitView();
+}
+function zoomAt(zoom,screen,world=toWorld(screen)){
+  camera.zoom=clamp(zoom,0.85,4);
+  camera.x=screen.x-world.x*zoomScale();
+  camera.y=screen.y-world.y*zoomScale();
+  draw();
+}
+function eventPoint(event){
+  const rect=map.getBoundingClientRect();
+  return {x:event.clientX-rect.left,y:event.clientY-rect.top};
+}
+function pinchPosition(){
+  const [first,second]=contacts.values();
+  return {center:{x:(first.x+second.x)/2,y:(first.y+second.y)/2},distance:Math.hypot(first.x-second.x,first.y-second.y)};
+}
+function startPinch(){
+  const {center,distance}=pinchPosition();
+  gesture={distance:Math.max(1,distance),zoom:camera.zoom,world:toWorld(center)};
+  single=null;
+}
+function positionItem(point){
+  const world=toWorld(point), cell=unproject(world.x,world.y);
+  pending.x=Math.floor(cell.x);pending.y=Math.floor(cell.y);draw();
+}
+map.addEventListener('pointerdown',event=>{
+  if(event.pointerType==='mouse'&&event.button!==0)return;
+  const point=eventPoint(event);
+  map.setPointerCapture(event.pointerId);
+  contacts.set(event.pointerId,point);
+  if(contacts.size===2){startPinch();return;}
+  if(contacts.size!==1)return;
+  single={id:event.pointerId,start:point,x:camera.x,y:camera.y,moved:false};
+});
+map.addEventListener('pointermove',event=>{
+  if(!contacts.has(event.pointerId))return;
+  const point=eventPoint(event);
+  contacts.set(event.pointerId,point);
+  if(gesture&&contacts.size>=2){
+    const {center,distance}=pinchPosition();
+    zoomAt(gesture.zoom*distance/gesture.distance,center,gesture.world);
+    return;
+  }
+  if(single?.id!==event.pointerId)return;
+  const dx=point.x-single.start.x,dy=point.y-single.start.y;
+  single.moved ||= Math.hypot(dx,dy)>5;
+  if(!single.moved)return;
+  if(pending){positionItem(point);return;}
+  camera.x=single.x+dx;camera.y=single.y+dy;draw();
+});
+function release(event){
+  if(!contacts.has(event.pointerId))return;
+  contacts.delete(event.pointerId);
+  if(gesture){
+    if(contacts.size>=2) startPinch();
+    else if(!contacts.size) gesture=null;
+    return;
+  }
+  if(event.type==='pointerup'&&single?.id===event.pointerId&&!single.moved){
+    const point=eventPoint(event);
+    if(pending) positionItem(point);
+    else {
+      const world=toWorld(point),cell=unproject(world.x,world.y);
+      const found=counters.find(item=>{
+        const {w,h}=sizeOf(item);
+        return cell.x>=item.x&&cell.x<item.x+w&&cell.y>=item.y&&cell.y<item.y+h;
+      });
+      if(found){pending={...found,editing:found};draw();}
+    }
+  }
+  single=null;
+}
+map.addEventListener('pointerup',release);
+map.addEventListener('pointercancel',release);
+map.addEventListener('lostpointercapture',release);
+map.addEventListener('wheel',event=>{
+  event.preventDefault();
+  zoomAt(camera.zoom*Math.exp(-event.deltaY*.0015),eventPoint(event));
+},{passive:false});
+function message(text){
+  const notice=find('notice');notice.textContent=text;notice.hidden=false;
+  clearTimeout(timer);timer=setTimeout(()=>notice.hidden=true,2400);
+}
+function closePanel(){find('overlay').hidden=true;}
+function showPanel(buy){
+  find('buy-panel').hidden=!buy;find('detail-panel').hidden=buy;find('overlay').hidden=false;
+}
+find('open-buy').onclick=()=>{
+  if(pending){message('Finish placing the counter first.');return;}
+  find('purchase').disabled=balance()<price;showPanel(true);
+};
+find('select-counter').onclick=()=>find('purchase').focus();
+find('purchase').onclick=()=>{
+  if(pending||balance()<price)return;
+  closePanel();pending={x:14,y:9,turn:0};draw();
+};
+find('rotate').onclick=()=>{
+  if(pending){pending.turn=(pending.turn+1)%4;draw();}
+};
+find('cancel').onclick=()=>{pending=null;draw();};
+find('confirm').onclick=()=>{
+  if(!pending||!checks(pending)||(!pending.editing&&balance()<price))return;
+  const {x,y,turn,editing}=pending;
+  if(editing)Object.assign(editing,{x,y,turn});else counters.push({x,y,turn});
+  pending=null;draw();
+};
+for(const button of find('placement').querySelectorAll('button')){
+  button.addEventListener('touchend',event=>{
+    if(event.touches.length||event.changedTouches.length!==1||button.disabled)return;
+    const {clientX,clientY}=event.changedTouches[0];
+    if(document.elementFromPoint(clientX,clientY)!==button)return;
+    event.preventDefault();
+    button.click();
+  },{passive:false});
+}
+document.querySelectorAll('[data-panel]').forEach(button=>{
+  button.onclick=()=>{
+    const title=button.dataset.panel;
+    find('panel-title').textContent=title;
+    find('reset-view').hidden=title!=='Options';
+    const body=find('panel-body');body.replaceChildren();
+    if(title==='Objectives'){
+      const targets=['Reputation: 500 / 300','Cash: '+currency(balance())+' / ₩100,000','Customers served: 0 / 10','Purchase rate: 0% / 40%','Shop value: '+currency(4350000+counters.length*price)+' / ₩5,500,000'];
+      const list=document.createElement('ul');
+      for(const target of targets){const li=document.createElement('li');li.textContent=target;list.append(li);}
+      body.append(list);
+    }else body.textContent=title==='Options'?'Pinch out to zoom in. Pinch in to zoom out.':'This section is not available in the prototype yet.';
+    showPanel(false);
+  };
+});
+document.querySelectorAll('[data-close]').forEach(button=>button.onclick=closePanel);
+find('overlay').onclick=event=>{if(event.target===find('overlay'))closePanel();};
+find('reset-view').onclick=()=>{fitView();closePanel();};
+document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'){
+    if(!find('overlay').hidden)closePanel();
+    else if(pending){pending=null;draw();}
+  }
+});
+mapImage.onload=counterImage.onload=draw;
+mapImage.onerror=()=>message('The level image could not load.');
+mapImage.src='Level1.png';counterImage.src='Forniture/Counter.png';
+window.addEventListener('resize',resize);resize();
+</script>
+</body>
+</html>
